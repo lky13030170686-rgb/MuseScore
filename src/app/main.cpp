@@ -119,16 +119,56 @@ static void appendCrashFile(const char* text)
     CloseHandle(handle);
 }
 
+//! Size cap for the crash file: the diagnostic handler must never be able to fill the disk.
+//! (2026-12-02: it had reached 497 MB, all of it MuseSampler noise — see `isKnownNoisyFault`.)
+static constexpr long long CRASH_LOG_LIMIT_BYTES = 64LL * 1024 * 1024;
+static bool g_crashLogSizeKnown = false;
+static long long g_crashLogBytes = 0;
+
 //! printf-style helper for the crash path: formats into a stack buffer, writes it to the crash
 //! file and to stderr. No allocation, so it is safe inside a fault handler.
 static void crashLogFmt(const char* format, ...)
 {
     char buffer[2048] = {};
 
+    if (g_crashLogBytes >= CRASH_LOG_LIMIT_BYTES) {
+        return;
+    }
+
     va_list args;
     va_start(args, format);
     vsnprintf(buffer, sizeof(buffer) - 1, format, args);
     va_end(args);
+
+    char path[MAX_PATH] = {};
+    if (!GetModuleFileNameA(nullptr, path, MAX_PATH)) {
+        return;
+    }
+    char* lastSlash = strrchr(path, '\\');
+    if (!lastSlash) {
+        return;
+    }
+    strcpy(lastSlash + 1, "dsh-crash.txt");
+    if (!g_crashLogSizeKnown) {
+        g_crashLogSizeKnown = true;
+        HANDLE handle = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER size = {};
+            if (GetFileSizeEx(handle, &size)) {
+                g_crashLogBytes = size.QuadPart;
+            }
+            CloseHandle(handle);
+        }
+    }
+    g_crashLogBytes += static_cast<long long>(strlen(buffer));
+    if (g_crashLogBytes >= CRASH_LOG_LIMIT_BYTES) {
+        // one final, self-describing line, then silence for the rest of this run
+        fputs("crash log reached its 64 MB cap - further fault details suppressed\n", stderr);
+        fflush(stderr);
+        appendCrashFile("crash log reached its 64 MB cap - further fault details suppressed\n");
+        return;
+    }
 
     fputs(buffer, stderr);
     fflush(stderr);
@@ -254,15 +294,38 @@ static void logStackFromContext(CONTEXT* context)
     }
 }
 
-//! Logs the fault itself: the signal handler cannot say where the access violation happened,
-//! this can. The exception keeps going afterwards, so the existing crash path is unchanged.
+//! Does this fault address live in MuseSampler's module?
 //!
-//! Deliberately does no symbol lookup: this runs inside a fault on whatever thread faulted --
-//! including realtime audio threads -- and loading a symbol file there (SymInitialize with
-//! invadeProcess suspends every thread) is heavy enough to break the app. Addresses are logged
-//! raw and symbolized afterwards, off the crash path.
+//! MuseSamplerCoreLib raises an integer divide-by-zero on its own worker thread while the sampler
+//! keeps working; the same signature is present on every start (see
+//! 音频轨/notes/崩溃定位-播放时崩溃.md §1.3). Reporting it in full — 48 backtrace frames, 256
+//! VirtualQuery calls per stack word, and one CreateFile/WriteFile/CloseHandle per line — costs
+//! tens of milliseconds *on the audio thread* roughly once a second: that is audible as a regular
+//! stutter during playback, and it is how dsh-crash.txt reached ~500 MB (2026-12-02).
+static bool isKnownNoisyFault(const void* address)
+{
+    MEMORY_BASIC_INFORMATION region = {};
+    if (VirtualQuery(address, &region, sizeof(region)) != sizeof(region) || !region.AllocationBase) {
+        return false;
+    }
+
+    char modulePath[MAX_PATH] = {};
+    if (!GetModuleFileNameA(reinterpret_cast<HMODULE>(region.AllocationBase), modulePath, MAX_PATH)) {
+        return false;
+    }
+
+    return strstr(modulePath, "MuseSampler") != nullptr;
+}
+
 static LONG WINAPI logFaultingException(EXCEPTION_POINTERS* info)
 {
+    //! Logs the fault itself: the signal handler cannot say where the access violation happened,
+    //! this can. The exception keeps going afterwards, so the existing crash path is unchanged.
+    //!
+    //! Deliberately does no symbol lookup: this runs inside a fault on whatever thread faulted --
+    //! including realtime audio threads -- and loading a symbol file there (SymInitialize with
+    //! invadeProcess suspends every thread) is heavy enough to break the app. Addresses are logged
+    //! raw and symbolized afterwards, off the crash path.
     const DWORD code = info->ExceptionRecord->ExceptionCode;
     if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION
         && code != EXCEPTION_INT_DIVIDE_BY_ZERO && code != EXCEPTION_STACK_OVERFLOW) {
@@ -276,6 +339,17 @@ static LONG WINAPI logFaultingException(EXCEPTION_POINTERS* info)
     static volatile ULONG_PTR lastAddress = 0;
     static volatile DWORD lastThread = 0;
     const ULONG_PTR address = reinterpret_cast<ULONG_PTR>(info->ExceptionRecord->ExceptionAddress);
+
+    if (isKnownNoisyFault(reinterpret_cast<const void*>(address))) {
+        static volatile LONG noisyFaults = 0;
+        if (InterlockedIncrement(&noisyFaults) == 1) {
+            crashLogFmt("fault: code=0x%08lX at 0x%llX in MuseSampler - known benign noise, "
+                        "this and all further occurrences are suppressed\n",
+                        code, static_cast<unsigned long long>(address));
+        }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
     const DWORD thread = GetCurrentThreadId();
     if (static_cast<DWORD>(lastCode) == code && lastAddress == address && lastThread == thread) {
         return EXCEPTION_CONTINUE_SEARCH;
@@ -312,8 +386,24 @@ static LONG WINAPI logFaultingException(EXCEPTION_POINTERS* info)
     // done afterwards off the crash path, because loading symbols on a faulting thread breaks
     // the app.
     const uintptr_t* stackWords = reinterpret_cast<const uintptr_t*>(info->ContextRecord->Rsp);
+
+    //! Only read words that are actually inside the committed stack region that holds RSP.
+    //! The old loop always read 256 words; on a thread whose stack had grown close to its end
+    //! (the audio worker, after a fault) that read walked into the guard page and raised a second,
+    //! self-inflicted 0xC0000005 *inside this handler* — which was logged too, doubling the noise.
+    int maxStackWords = 256;
+    MEMORY_BASIC_INFORMATION stackRegion = {};
+    if (VirtualQuery(stackWords, &stackRegion, sizeof(stackRegion)) == sizeof(stackRegion)
+        && stackRegion.RegionSize > 0) {
+        const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(stackRegion.BaseAddress) + stackRegion.RegionSize;
+        const uintptr_t wordsAvailable = (regionEnd - info->ContextRecord->Rsp) / sizeof(uintptr_t);
+        if (wordsAvailable < static_cast<uintptr_t>(maxStackWords)) {
+            maxStackWords = static_cast<int>(wordsAvailable);
+        }
+    }
+
     int found = 0;
-    for (int i = 0; i < 256 && found < 48; ++i) {
+    for (int i = 0; i < maxStackWords && found < 48; ++i) {
         const uintptr_t value = stackWords[i];
         if (value < 0x10000) {
             continue;
