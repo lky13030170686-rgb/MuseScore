@@ -1191,7 +1191,9 @@ muse::ByteArray Selection::symbolListMimeData() const
         case ElementType::CHORD_BRACKET:
         case ElementType::TREMOLO_SINGLECHORD: {
             // ignore articulations not attached to chords/rest or segment
-            if (!e->ownershipParent()->isChordRest()) {
+            //! `ownershipParent()` can be null (dummy parent / detached element) — guard before
+            //! the dereference (2026-12-02, same family as the `ownershipParent` crash).
+            if (!e->ownershipParent() || !e->ownershipParent()->isChordRest()) {
                 continue;
             }
             ChordRest* cr = toChordRest(e->ownershipParent());
@@ -1228,7 +1230,10 @@ muse::ByteArray Selection::symbolListMimeData() const
         case ElementType::HARMONY:
         case ElementType::FRET_DIAGRAM:
             // ignore chord symbols or fret diagrams not attached to segment
-            if (e->ownershipParent()->isSegment()) {
+            //! `ownershipParent()` is null for a dummy-parented or detached element; the old
+            //! code dereferenced it and crashed with a null `this` (same shape as the 2026-12-02
+            //! `ownershipParent` crash).
+            if (e->ownershipParent() && e->ownershipParent()->isSegment()) {
                 seg = toSegment(e->ownershipParent());
                 break;
             }

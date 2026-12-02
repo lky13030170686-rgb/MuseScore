@@ -589,7 +589,11 @@ bool TRead::readItemProperties(EngravingItem* item, XmlReader& e, ReadContext& c
 
 static Spanner* tryCreateSpanner(const AsciiStringView& tag, ReadContext& ctx, bool requireNoteAnchor)
 {
-    ElementType type = TConv::fromXml(tag, ElementType::INVALID);
+    //! `silent`: this runs for *every* child tag of a note that no earlier branch recognised —
+    //! including `eid`, `offset`, `track`, … — so a miss is the normal case, not an error.
+    //! Without it every `<Note>` in a copied/pasted selection produced one
+    //! "not found type for tag: eid" ERROR line (833 notes -> 833 lines per paste, 2026-12-02).
+    ElementType type = TConv::fromXml(tag, ElementType::INVALID, /* silent = */ true);
     if (type == ElementType::INVALID) {
         return nullptr;
     }
