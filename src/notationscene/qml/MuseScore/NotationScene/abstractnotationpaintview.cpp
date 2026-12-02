@@ -275,7 +275,6 @@ void AbstractNotationPaintView::onLoadNotation(INotationPtr)
     }
 
     m_notation->notationChanged().onReceive(this, [this](const RectF& updateRect) {
-        m_pageCache.clear();
         updateLoopMarkers();
         updateShadowNoteVisibility();
         scheduleRedraw(updateRect.isValid() ? fromLogical(updateRect) : RectF());
@@ -411,8 +410,6 @@ void AbstractNotationPaintView::onLoadNotation(INotationPtr)
 
 void AbstractNotationPaintView::onUnloadNotation(INotationPtr)
 {
-    m_pageCache.clear();
-
     m_notation->notationChanged().disconnect(this);
     INotationInteractionPtr interaction = m_notation->interaction();
     interaction->noteInput()->stateChanged().disconnect(this);
@@ -1642,25 +1639,21 @@ bool AbstractNotationPaintView::shouldAdjustCanvasVerticallyDuringPlayback(const
         return false;
     }
 
-    if (m_pageCache.adjustVerticallyDuringPlayback.has_value()) {
-        return m_pageCache.adjustVerticallyDuringPlayback.value();
-    }
-
+    //! ⛔ Not cached any more (2026-12-02). Both the page pointer and this flag used to be kept
+    //! between timer ticks; a re-layout rebuilds the page, so the flag described the *previous*
+    //! layout. Recomputing is a loop over the page's systems (a handful).
     int nonEmptySystemCount = 0;
-    m_pageCache.adjustVerticallyDuringPlayback = false;
-
     for (const System* system : page->systems()) {
         if (!system->staves().empty()) {
             nonEmptySystemCount++;
         }
 
         if (nonEmptySystemCount > 1) {
-            m_pageCache.adjustVerticallyDuringPlayback = true;
-            break;
+            return true;
         }
     }
 
-    return m_pageCache.adjustVerticallyDuringPlayback.value();
+    return false;
 }
 
 void AbstractNotationPaintView::onPlaybackCursorRectChanged()
@@ -1682,19 +1675,19 @@ void AbstractNotationPaintView::onPlaybackCursorRectChanged()
 
 const Page* AbstractNotationPaintView::pageByPoint(const PointF& point) const
 {
-    if (m_pageCache.page) {
-        const RectF r = m_pageCache.page->ldata()->bbox().translated(m_pageCache.page->pos());
-        if (r.contains(point)) {
-            return m_pageCache.page;
-        }
-    }
-
-    m_pageCache.clear();
-
+    //! ⛔⛔ **No cached `Page*`** (2026-12-02 crash). This is called from a 23 ms timer while the
+    //! playback cursor moves (`updatePlaybackCursorInterpolated` → `movePlaybackCursor` →
+    //! `shouldAdjustCanvasVerticallyDuringPlayback`). `Page` objects are destroyed and rebuilt by
+    //! any re-layout — an edit, undo, paste, save or a view-size change — and the cached pointer
+    //! then dangles; the next tick dereferenced it (`page->ldata()`, old line 1686) and the
+    //! process died with `execute of address 0x0`. Resolving per call is just a walk over the
+    //! score's page rectangles (a few), so there is nothing to gain by caching it.
+    //!
+    //! (2006-11-06 taught the same lesson for `PlaybackCursor`'s System/Measure/Segment cache —
+    //! see 进度快照 第 176 条. Any raw pointer into the layout is only valid until the next
+    //! re-layout.)
     INotationElementsPtr elements = notationElements();
-    m_pageCache.page = elements ? elements->pageByPoint(point) : nullptr;
-
-    return m_pageCache.page;
+    return elements ? elements->pageByPoint(point) : nullptr;
 }
 
 PointF AbstractNotationPaintView::alignToCurrentPageBorder(const RectF& showRect, const PointF& pos) const

@@ -318,15 +318,12 @@ private:
     muse::RectF m_shadowNoteRect;
     muse::RectF m_previewMeasureRect;
 
-    struct PageCache {
-        const Page* page = nullptr;
-        std::optional<bool> adjustVerticallyDuringPlayback;
-
-        void clear()
-        {
-            *this = PageCache();
-        }
-    } mutable m_pageCache;
+    //! ⛔ There is deliberately no `Page*` cache here any more (2026-12-02).
+    //! `pageByPoint()` is called from the 23 ms playback-cursor timer, and a cache of a raw
+    //! `Page*` (plus a flag derived from that page) goes stale the moment the score is
+    //! re-laid out — an edit, undo, paste, save, or a view-size change. The next tick then
+    //! dereferenced freed memory and the app died with `execute of address 0x0`.
+    //! See the comment in `pageByPoint()` and 进度快照 第 176 / 178 条.
 
     QQuickItem* m_playbackCursorItem = nullptr;
 
